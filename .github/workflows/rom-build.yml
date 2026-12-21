@@ -1,0 +1,65 @@
+name: Custom ROM Matrix Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_branch:
+        description: "Manifest branch (e.g. lineage-22.2)"
+        required: true
+        default: "lineage-22.2"
+
+jobs:
+  build-rom:
+    runs-on: [self-hosted, linux, x64, rom-builder] # swap to ubuntu-24.04 only for small/cached trees
+    timeout-minutes: 360
+    fail-fast: false
+    strategy:
+      max-parallel: 2
+      matrix:
+        include:
+          - device: x6812
+            variant: userdebug
+            target: lineage_x6812
+            with_gms: false
+          - device: x6812b
+            variant: userdebug
+            target: lineage_x6812b
+            with_gms: false
+
+    env:
+      USE_CCACHE: "1"
+      CCACHE_EXEC: "/usr/bin/ccache"
+      CCACHE_DIR: "/mnt/rom-cache/ccache/${{ matrix.device }}"
+
+    steps:
+      - name: Checkout build scripts & local manifests
+        uses: actions/checkout@v4
+
+      - name: Prep build environment
+        run: |
+          mkdir -p ~/android/${{ matrix.device }} "${{ env.CCACHE_DIR }}"
+          ccache -M 80G
+
+      - name: Sync ROM source (shallow)
+        working-directory: ~/android/${{ matrix.device }}
+        run: |
+          repo init -u https://github.com/LineageOS/android.git -b ${{ inputs.rom_branch }} --depth=1 --no-clone-bundle
+          mkdir -p .repo/local_manifests
+          cp ${{ github.workspace }}/manifests/${{ matrix.device }}.xml .repo/local_manifests/roomservice.xml
+          repo sync -c -j$(nproc) --force-sync --no-clone-bundle --no-tags
+
+      - name: Build ROM
+        working-directory: ~/android/${{ matrix.device }}
+        run: |
+          set -e
+          source build/envsetup.sh
+          lunch ${{ matrix.target }}-${{ matrix.variant }}
+          mka bacon
+
+      - name: Upload ROM artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rom-${{ matrix.device }}-${{ matrix.variant }}-${{ github.run_id }}
+          path: ~/android/${{ matrix.device }}/out/target/product/x6812/*.zip
+          retention-days: 7
