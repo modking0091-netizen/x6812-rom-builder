@@ -1,4 +1,4 @@
-name: Custom ROM Matrix Build
+name: Custom ROM Distributed Matrix Build
 
 on:
   workflow_dispatch:
@@ -7,59 +7,138 @@ on:
         description: "Manifest branch (e.g. lineage-22.2)"
         required: true
         default: "lineage-22.2"
+      device:
+        description: "Target device"
+        type: choice
+        options:
+          - x6812
+          - x6812b
+        default: "x6812"
+      worker_count:
+        description: "Number of GitHub-hosted distcc worker runners (1-8)"
+        required: true
+        default: "4"
+      coordinator_runner:
+        description: "Coordinator runner label (needs ~300GB disk, e.g. ubuntu-24.04-16core or self-hosted)"
+        required: true
+        default: "ubuntu-24.04-16core"
 
 jobs:
-  build-rom:
-    runs-on: [self-hosted, linux, x64, rom-builder] # swap to ubuntu-24.04 only for small/cached trees
+  # ============================================================================
+  # 1. N GitHub-hosted runners acting as distributed C/C++ compile workers
+  #    Requires repo secret: TS_AUTHKEY (reusable Tailscale auth key)
+  # ============================================================================
+  distcc-workers:
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    fail-fast: false
     strategy:
-      max-parallel: 2
+      fail-fast: false
       matrix:
-        include:
-          - device: x6812
-            variant: userdebug
-            target: lineage_x6812
-            with_gms: false
-          - device: x6812b
-            variant: userdebug
-            target: lineage_x6812b
-            with_gms: false
+        worker_id: [1, 2, 3, 4, 5, 6, 7, 8]
+    if: ${{ matrix.worker_id <= fromJSON(inputs.worker_count) }}
 
+    steps:
+      - name: Connect worker to Tailscale mesh
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:rom-worker
+          hostname: x6812-worker-${{ github.run_id }}-${{ matrix.worker_id }}
+
+      - name: Install distcc & build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y distcc ccache clang lld gcc-aarch64-linux-gnu
+
+      - name: Start distccd and wait for coordinator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TS_IP=$(tailscale ip -4)
+          echo "Worker ${{ matrix.worker_id }} listening on ${TS_IP}:3632"
+          distccd --daemon --listen 0.0.0.0 --port 3632 --allow 100.64.0.0/10 --jobs $(nproc) --log-file /tmp/distccd.log
+
+          # Poll until coordinator job completes (or timeout)
+          while true; do
+            STATUS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs \
+              --jq '.jobs[] | select(.name | startswith("coordinator")) | .status' || echo "in_progress")
+            if [ "$STATUS" = "completed" ]; then
+              echo "Coordinator finished. Shutting down worker."
+              break
+            fi
+            sleep 30
+          done
+
+  # ============================================================================
+  # 2. Coordinator runner: syncs ROM, discovers all N worker IPs, builds ROM
+  # ============================================================================
+  coordinator:
+    runs-on: ${{ inputs.coordinator_runner }}
+    timeout-minutes: 360
     env:
       USE_CCACHE: "1"
       CCACHE_EXEC: "/usr/bin/ccache"
-      CCACHE_DIR: "/mnt/rom-cache/ccache/${{ matrix.device }}"
+      CCACHE_DIR: "/tmp/ccache/${{ inputs.device }}"
 
     steps:
       - name: Checkout build scripts & local manifests
         uses: actions/checkout@v4
 
-      - name: Prep build environment
+      - name: Connect coordinator to Tailscale mesh
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:rom-coordinator
+          hostname: x6812-coord-${{ github.run_id }}
+
+      - name: Free disk & prep build environment
         run: |
-          mkdir -p ~/android/${{ matrix.device }} "${{ env.CCACHE_DIR }}"
-          ccache -M 80G
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y repo ccache distcc git-lfs bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev
+          mkdir -p ~/android/${{ inputs.device }} "${{ env.CCACHE_DIR }}"
+          ccache -M 50G
 
       - name: Sync ROM source (shallow)
-        working-directory: ~/android/${{ matrix.device }}
+        working-directory: ~/android/${{ inputs.device }}
         run: |
           repo init -u https://github.com/LineageOS/android.git -b ${{ inputs.rom_branch }} --depth=1 --no-clone-bundle
           mkdir -p .repo/local_manifests
-          cp ${{ github.workspace }}/manifests/${{ matrix.device }}.xml .repo/local_manifests/roomservice.xml
+          cp ${{ github.workspace }}/manifests/${{ inputs.device }}.xml .repo/local_manifests/roomservice.xml
           repo sync -c -j$(nproc) --force-sync --no-clone-bundle --no-tags
 
+      - name: Discover N GitHub-hosted distcc workers
+        id: discover
+        run: |
+          echo "Waiting for Tailscale workers for run ${{ github.run_id }}..."
+          sleep 20
+          WORKERS=$(tailscale status --json | jq -r \
+            --arg prefix "x6812-worker-${{ github.run_id }}-" \
+            '.Peer[] | select(.HostName | startswith($prefix)) | .TailscaleIPs[0] + "/4"' | tr '\n' ' ')
+          echo "Discovered workers: ${WORKERS}"
+          if [ -n "$WORKERS" ]; then
+            echo "DISTCC_HOSTS=localhost/$(nproc) ${WORKERS}" >> "$GITHUB_ENV"
+            echo "CC_WRAPPER=ccache distcc" >> "$GITHUB_ENV"
+          else
+            echo "No remote workers found; building locally."
+          fi
+
       - name: Build ROM
-        working-directory: ~/android/${{ matrix.device }}
+        working-directory: ~/android/${{ inputs.device }}
         run: |
           set -e
+          TARGET_NAME="lineage_${{ inputs.device }}"
           source build/envsetup.sh
-          lunch ${{ matrix.target }}-${{ matrix.variant }}
-          mka bacon
+          lunch "${TARGET_NAME}-userdebug"
+          JOBS=$(( $(nproc) + 4 * ${{ inputs.worker_count }} ))
+          mka -j"${JOBS}" bacon
 
       - name: Upload ROM artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: rom-${{ matrix.device }}-${{ matrix.variant }}-${{ github.run_id }}
-          path: ~/android/${{ matrix.device }}/out/target/product/x6812/*.zip
+          name: rom-${{ inputs.device }}-userdebug-${{ github.run_id }}
+          path: ~/android/${{ inputs.device }}/out/target/product/x6812/*.zip
           retention-days: 7
