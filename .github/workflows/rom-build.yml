@@ -54,9 +54,7 @@ jobs:
       - name: Connect worker to Tailscale mesh
         uses: tailscale/github-action@v3
         with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:rom-worker
+          authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: x6812-worker-${{ github.run_id }}-${{ matrix.worker_id }}
 
       - name: Install distcc & build toolchain
@@ -101,9 +99,7 @@ jobs:
       - name: Connect coordinator to Tailscale mesh
         uses: tailscale/github-action@v3
         with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:rom-coordinator
+          authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: x6812-coord-${{ github.run_id }}
 
       - name: Free disk & prep build environment
