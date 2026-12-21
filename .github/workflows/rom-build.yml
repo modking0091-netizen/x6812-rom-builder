@@ -24,18 +24,31 @@ on:
         default: "ubuntu-24.04-16core"
 
 jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      worker_ids: ${{ steps.gen.outputs.worker_ids }}
+    steps:
+      - name: Generate worker matrix IDs
+        id: gen
+        run: |
+          COUNT="${{ inputs.worker_count }}"
+          if [ "$COUNT" -lt 1 ]; then COUNT=1; fi
+          if [ "$COUNT" -gt 8 ]; then COUNT=8; fi
+          IDS=$(seq 1 "$COUNT" | jq -R . | jq -sc .)
+          echo "worker_ids=${IDS}" >> "$GITHUB_OUTPUT"
+
   # ============================================================================
   # 1. N GitHub-hosted runners acting as distributed C/C++ compile workers
-  #    Requires repo secret: TS_AUTHKEY (reusable Tailscale auth key)
   # ============================================================================
   distcc-workers:
+    needs: setup
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        worker_id: [1, 2, 3, 4, 5, 6, 7, 8]
-    if: ${{ matrix.worker_id <= fromJSON(inputs.worker_count) }}
+        worker_id: ${{ fromJSON(needs.setup.outputs.worker_ids) }}
 
     steps:
       - name: Connect worker to Tailscale mesh
@@ -59,10 +72,9 @@ jobs:
           echo "Worker ${{ matrix.worker_id }} listening on ${TS_IP}:3632"
           distccd --daemon --listen 0.0.0.0 --port 3632 --allow 100.64.0.0/10 --jobs $(nproc) --log-file /tmp/distccd.log
 
-          # Poll until coordinator job completes (or timeout)
           while true; do
             STATUS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs \
-              --jq '.jobs[] | select(.name | startswith("coordinator")) | .status' || echo "in_progress")
+              --jq '.jobs[] | select(.name == "coordinator") | .status' || echo "in_progress")
             if [ "$STATUS" = "completed" ]; then
               echo "Coordinator finished. Shutting down worker."
               break
@@ -74,6 +86,7 @@ jobs:
   # 2. Coordinator runner: syncs ROM, discovers all N worker IPs, builds ROM
   # ============================================================================
   coordinator:
+    needs: setup
     runs-on: ${{ inputs.coordinator_runner }}
     timeout-minutes: 360
     env:
@@ -98,15 +111,15 @@ jobs:
           df -h
           sudo apt-get update
           sudo apt-get install -y repo ccache distcc git-lfs bc bison build-essential ccache curl flex g++-multilib gcc-multilib git gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev
-          mkdir -p ~/android/${{ inputs.device }} "${{ env.CCACHE_DIR }}"
+          mkdir -p "$HOME/android/${{ inputs.device }}" "${{ env.CCACHE_DIR }}"
           ccache -M 50G
 
       - name: Sync ROM source (shallow)
-        working-directory: ~/android/${{ inputs.device }}
         run: |
+          cd "$HOME/android/${{ inputs.device }}"
           repo init -u https://github.com/LineageOS/android.git -b ${{ inputs.rom_branch }} --depth=1 --no-clone-bundle
           mkdir -p .repo/local_manifests
-          cp ${{ github.workspace }}/manifests/${{ inputs.device }}.xml .repo/local_manifests/roomservice.xml
+          cp "${{ github.workspace }}/manifests/${{ inputs.device }}.xml" .repo/local_manifests/roomservice.xml
           repo sync -c -j$(nproc) --force-sync --no-clone-bundle --no-tags
 
       - name: Discover N GitHub-hosted distcc workers
@@ -126,9 +139,9 @@ jobs:
           fi
 
       - name: Build ROM
-        working-directory: ~/android/${{ inputs.device }}
         run: |
           set -e
+          cd "$HOME/android/${{ inputs.device }}"
           TARGET_NAME="lineage_${{ inputs.device }}"
           source build/envsetup.sh
           lunch "${TARGET_NAME}-userdebug"
